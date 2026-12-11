@@ -1,0 +1,97 @@
+name: Build and Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      configuration:
+        description: 'Build configuration'
+        required: true
+        default: 'Release'
+        type: choice
+        options:
+          - Release
+          - Debug
+      enable_update_notifications:
+        description: 'Enable opt-in GitHub release update check'
+        required: false
+        default: false
+        type: boolean
+  push:
+    tags:
+      - '*.*.*.*'
+      - 'v*.*.*.*'
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Install pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 9
+
+      - name: Setup MSBuild and .NET Framework 4.8
+        uses: microsoft/setup-msbuild@v2
+
+      - name: Validate release metadata (tag builds)
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: pwsh
+        run: |
+          $tag = "${{ github.ref_name }}" -replace '^v', ''
+          if (Test-Path ".\scripts\validate-release-metadata.ps1") {
+            & ".\scripts\validate-release-metadata.ps1" -Version $tag
+          }
+
+      - name: Build and run test suite
+        shell: pwsh
+        env:
+          CFG: ${{ inputs.configuration || 'Release' }}
+          OPT_IN_UPDATES: ${{ inputs.enable_update_notifications && 'true' || 'false' }}
+        run: |
+          $argsList = @('-Configuration', $env:CFG)
+          if ($env:OPT_IN_UPDATES -eq 'true') {
+            $argsList += '-EnableUpdateNotifications'
+          }
+          & ".\build.ps1" @argsList
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: WandEnhancer-${{ inputs.configuration || 'Release' }}
+          path: |
+            WandEnhancer/bin/${{ inputs.configuration || 'Release' }}/WandEnhancer.exe
+            WandEnhancer/bin/${{ inputs.configuration || 'Release' }}/*.dll
+            WandEnhancer/bin/${{ inputs.configuration || 'Release' }}/*.config
+          if-no-files-found: warn
+
+      - name: Extract changelog and create GitHub Release
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tagName = "${{ github.ref_name }}"
+          $version = $tagName -replace '^v', ''
+          $notesFile = "$env:RUNNER_TEMP/release-notes.md"
+
+          if (Test-Path ".\scripts\get-changelog-section.ps1") {
+            & ".\scripts\get-changelog-section.ps1" -Version $version | Out-File -FilePath $notesFile -Encoding utf8
+          } else {
+            "Release $tagName" | Out-File -FilePath $notesFile -Encoding utf8
+          }
+
+          gh release create $tagName --title $tagName --notes-file $notesFile
